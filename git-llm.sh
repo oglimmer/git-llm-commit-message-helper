@@ -10,7 +10,19 @@ set -euo pipefail
 
 # --- Cleanup trap ---
 typeset -a _cleanup_files=()
-cleanup() { for f in "${_cleanup_files[@]}"; do [[ -f "$f" ]] && rm -f "$f"; done }
+_saved_tty=""
+cleanup() {
+    close_screen
+    for f in "${_cleanup_files[@]}"; do [[ -f "$f" ]] && rm -f "$f"; done
+}
+# Leave the file dialog's full-screen mode (no-op if it is not open).
+close_screen() {
+    if [[ -n "$_saved_tty" ]]; then
+        printf '\e[?7h\e[?25h\e[?1049l' > /dev/tty
+        stty "$_saved_tty" < /dev/tty
+        _saved_tty=""
+    fi
+}
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
@@ -31,37 +43,167 @@ edit_message() {
     cat "$file"
 }
 
+# --- File dialog ---
+# Parallel arrays, one entry per changed file.
+typeset -a file_names=() file_codes=() file_orig=() file_sel=()
+has_unstaged=false
+
+# Fill the arrays from `git status`. Selection marks:
+#   x = fully staged, ~ = partly staged, - = not staged
+load_files() {
+    local entry code mark
+    local status_file
+    status_file=$(mktemp)
+    _cleanup_files+=("$status_file")
+    git status --porcelain=v1 -z --no-renames --untracked-files=all \
+        --ignore-submodules=dirty > "$status_file"
+    while IFS= read -r -d '' entry; do
+        code="${entry[1,2]}"
+        case "$code" in
+            DD|AA|U?|?U) die "unresolved merge conflict: ${entry[4,-1]}" ;;
+            '??'|' '?)   mark='-'; has_unstaged=true ;;
+            ?' ')        mark='x' ;;
+            *)           mark='~'; has_unstaged=true ;;
+        esac
+        file_names+=("${entry[4,-1]}")
+        file_codes+=("$code")
+        file_orig+=("$mark")
+        file_sel+=("$mark")
+    done < "$status_file"
+}
+
+# Let the user pick files. Returns 0 for commit, 1 for cancel.
+# The index is not touched here, so cancel leaves everything as it was.
+pick_files() {
+    local cur=1 top=1 total=${#file_names} note="" key rest rows i line label frame mark
+    local -a picked full
+    _saved_tty=$(stty -g < /dev/tty)
+    stty -echo -icanon < /dev/tty
+    printf '\e[?1049h\e[?25l\e[?7l' > /dev/tty   # alt screen, no cursor, no wrap
+
+    while true; do
+        picked=(${(M)file_sel:#[x~]})
+        full=(${(M)file_sel:#x})
+        rows=$(stty size < /dev/tty)
+        rows=$(( ${rows%% *} - 6 ))
+        if (( rows < 1 )); then rows=1; fi
+        if (( cur < top )); then top=$cur; fi
+        if (( cur >= top + rows )); then top=$(( cur - rows + 1 )); fi
+
+        frame=$'\e[H\e[2J\e[1mSelect files to commit\e[0m'
+        frame+=" (${#picked} of $total selected)"$'\r\n\r\n'
+        for (( i = top; i < top + rows && i <= total; i++ )); do
+            case "${file_codes[i]}" in
+                '??'|*A*) label="new     " ;;
+                *D*)      label="deleted " ;;
+                *)        label="changed " ;;
+            esac
+            mark="${file_sel[i]}"
+            if [[ "$mark" == '-' ]]; then mark=' '; fi
+            line=" [$mark] $label ${(V)file_names[i]} "
+            if (( i == cur )); then line=$'\e[7m'"$line"$'\e[0m'; fi
+            frame+="$line"$'\r\n'
+        done
+        frame+=$'\r\n'"up/down move   space select   a all/none   enter AI commit   q cancel"
+        frame+=$'\r\n'"[~] = only part of the file is staged   $note"
+        printf '%s' "$frame" > /dev/tty
+        note=""
+
+        read -rk1 key < /dev/tty || return 1
+        if [[ "$key" == $'\e' ]]; then
+            # Arrow keys arrive as ESC [ A or ESC O A; a lone ESC cancels.
+            rest=""
+            if read -rk1 -t 0.1 rest < /dev/tty; then
+                read -rk1 -t 0.1 rest < /dev/tty || true
+                case "$rest" in
+                    A) key=k ;;
+                    B) key=j ;;
+                    *) continue ;;
+                esac
+            else
+                return 1
+            fi
+        fi
+
+        case "$key" in
+            k) if (( cur > 1 )); then cur=$(( cur - 1 )); fi ;;
+            j) if (( cur < total )); then cur=$(( cur + 1 )); fi ;;
+            ' ')
+                case "${file_sel[cur]}" in
+                    '~') file_sel[cur]='x' ;;
+                    '-') if [[ "${file_orig[cur]}" == '~' ]]; then file_sel[cur]='~'; else file_sel[cur]='x'; fi ;;
+                    x)   file_sel[cur]='-' ;;
+                esac ;;
+            a)
+                mark='x'
+                if (( ${#full} == total )); then mark='-'; fi
+                for (( i = 1; i <= total; i++ )); do file_sel[i]="$mark"; done ;;
+            $'\n'|$'\r')
+                if (( ${#picked} > 0 )); then return 0; fi
+                note="Select at least one file." ;;
+            q) return 1 ;;
+        esac
+    done
+}
+
+# Make the index match the selection. Untouched files keep their staged state.
+apply_selection() {
+    local i
+    local -a to_add=() to_reset=()
+    for (( i = 1; i <= ${#file_names}; i++ )); do
+        if [[ "${file_sel[i]}" == "${file_orig[i]}" ]]; then continue; fi
+        case "${file_sel[i]}" in
+            x) to_add+=("${file_names[i]}") ;;
+            -) to_reset+=("${file_names[i]}") ;;
+        esac
+    done
+    if (( ${#to_reset} )); then
+        printf '%s\0' "${to_reset[@]}" |
+            git --literal-pathspecs reset -q --pathspec-from-file=- --pathspec-file-nul
+    fi
+    if (( ${#to_add} )); then
+        printf '%s\0' "${to_add[@]}" |
+            git --literal-pathspecs add -A --pathspec-from-file=- --pathspec-file-nul
+    fi
+}
+
 usage() {
     cat <<'EOF'
 Usage: git llm [options]
 
-Generate an AI commit message from staged changes.
+Commit with an AI-generated message.
+
+If all changes are staged, commits right away.
+Otherwise opens a dialog to select the files to commit.
 
 Options:
-  -y, --yes         Skip confirmation prompt; commit immediately (alias: --no-ask)
-  -e, --edit        Go straight to editor (skip y/n/e prompt)
+  -y, --yes         Never open the dialog; commit only what is staged (alias: --no-ask)
+  -a, --ask         Ask [y]es/[e]dit/[n]o before the commit
+  -e, --edit        Open the message in the editor before the commit
   -b, --backend B   Backend to use: llm | claude
                     (default: $GIT_LLM_BACKEND, else first of llm/claude found)
   -m, --model M     Model to use (passed to `llm -m` or `claude --model`)
   -h, --help        Show this help
 
-Workflow:
-  1. Stage changes with `git add`
-  2. Run `git llm`
-  3. Review the suggested message
-  4. Choose: [y]es to commit, [e]dit to refine, [n]o to abort
+Dialog keys:
+  up/down (or k/j)  Move
+  space             Select or unselect a file
+  a                 Select all or none
+  enter             Commit the selected files with an AI message
+  q, esc            Cancel; nothing is changed
 EOF
     exit 0
 }
 
 # --- Parse arguments ---
-mode=prompt   # prompt | yes | edit
+mode=auto     # auto | yes | prompt | edit
 model=""
 backend="${GIT_LLM_BACKEND:-}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -y|--yes|--no-ask) mode=yes ;;
+        -a|--ask)          mode=prompt ;;
         -e|--edit)         mode=edit ;;
         -b|--backend)
             [[ -z "${2:-}" ]] && die "--backend requires an argument"
@@ -97,6 +239,23 @@ esac
 
 # --- Preflight checks ---
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "not inside a git repository"
+
+# --- Select files (only if something is not staged) ---
+if [[ "$mode" != yes ]]; then
+    cd "$(git rev-parse --show-toplevel)"   # status paths are relative to the root
+    load_files
+    (( ${#file_names} )) || die "nothing to commit"
+    if $has_unstaged; then
+        [[ -t 0 && -t 1 ]] || die "some changes are not staged and there is no terminal for the dialog. Use --yes to commit only what is staged."
+        if ! pick_files; then
+            close_screen
+            echo "Cancelled. Nothing changed."
+            exit 1
+        fi
+        close_screen
+        apply_selection
+    fi
+fi
 
 if [[ -z "$(git diff --cached --name-only)" ]]; then
     die "no staged changes. Stage files with 'git add' first."
@@ -170,8 +329,8 @@ reset
 echo
 
 case "$mode" in
-    yes)
-        echo "Committing (--yes)..."
+    auto|yes)
+        echo "Committing..."
         ;;
     edit)
         temp_file=$(mktemp)

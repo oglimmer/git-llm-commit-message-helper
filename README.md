@@ -15,16 +15,22 @@ chmod +x /usr/local/bin/git-llm
 ## Usage
 
 ```sh
-git add -p                # stage changes as usual
-git llm                   # generate + review commit message
+git llm                   # select files if needed, then commit with an AI message
+git llm --ask             # review the message before the commit
 git llm -b claude         # use the claude CLI instead of llm
 ```
+
+- **All changes are staged:** commits right away.
+- **Some changes are not staged:** opens a dialog with all changed and new files.
+  Select files with `space` (or `a` for all), then press `enter` to commit or `q`
+  to cancel. Cancel does not change your staged files.
 
 Options:
 
 ```
--y, --yes         Commit immediately without confirmation (alias: --no-ask)
--e, --edit        Open message in editor (skip y/n/e prompt)
+-y, --yes         Never open the dialog; commit only what is staged (alias: --no-ask)
+-a, --ask         Ask y/e/n before the commit
+-e, --edit        Open message in editor before the commit
 -b, --backend B   Backend: llm | claude
 -m, --model M     Use a specific model (llm -m / claude --model)
 ```
@@ -35,11 +41,9 @@ flag accepts Claude aliases like `sonnet`, `opus`, or `haiku`.
 
 ## Tip: git alias
 
-Stage everything and commit in one shot:
-
 ```gitconfig
 [alias]
-    ai = !git add . && git llm --no-ask
+    ai = !git llm -b claude
 ```
 
 Then just run `git ai`.
